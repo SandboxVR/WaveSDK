@@ -1,0 +1,117 @@
+{
+  "classes": [
+    {
+      "type": "Lcom/htc/vr/sdk/VRActivityDelegate;",
+      "mode": "merge",
+      "jar": true,
+      "methods": [
+        {
+          "name": "onCreate",
+          "descriptor": "(Landroid/os/Bundle;)V",
+          "action": "replace"
+        },
+        {
+          "name": "onDestroy",
+          "descriptor": "()V",
+          "action": "replace"
+        },
+        {
+          "name": "acceptsWaveReady",
+          "descriptor": "()Z",
+          "action": "add"
+        },
+        {
+          "name": "beginPlatformConnection",
+          "descriptor": "()V",
+          "action": "add"
+        },
+        {
+          "name": "finishPlatformConnection",
+          "descriptor": "()V",
+          "action": "add"
+        },
+        {
+          "name": "requestWaveReady",
+          "descriptor": "(Z)V",
+          "action": "add"
+        },
+        {
+          "name": "dispatchWaveReady",
+          "descriptor": "()V",
+          "action": "add"
+        }
+      ],
+      "fields": [
+        {
+          "name": "activityCreated",
+          "descriptor": "Z"
+        },
+        {
+          "name": "activityRetired",
+          "descriptor": "Z"
+        },
+        {
+          "name": "platformConnected",
+          "descriptor": "Z"
+        },
+        {
+          "name": "readyPending",
+          "descriptor": "Z"
+        },
+        {
+          "name": "pendingExternalDisplay",
+          "descriptor": "Z"
+        },
+        {
+          "name": "creationState",
+          "descriptor": "Landroid/os/Bundle;"
+        },
+        {
+          "name": "notifiedPlatform",
+          "descriptor": "Lcom/htc/vr/sdk/VRPlatformInterface;"
+        }
+      ]
+    },
+    {
+      "type": "Lcom/htc/vr/sdk/VRActivityDelegate$2;",
+      "mode": "merge",
+      "jar": true,
+      "methods": [
+        {
+          "name": "onConnected",
+          "descriptor": "()V",
+          "action": "replace"
+        },
+        {
+          "name": "callOnVrEnvironmentVerifyCompleted",
+          "descriptor": "(Z)V",
+          "action": "replace"
+        }
+      ],
+      "fields": []
+    },
+    {
+      "type": "Lcom/htc/vr/sdk/wvrvrplatform/WvrVRPlatform;",
+      "mode": "merge",
+      "jar": true,
+      "methods": [
+        {
+          "name": "onCreate",
+          "descriptor": "(Landroid/os/Bundle;)V",
+          "action": "replace"
+        },
+        {
+          "name": "ensureActivityCreated",
+          "descriptor": "(Landroid/os/Bundle;)V",
+          "action": "add"
+        }
+      ],
+      "fields": [
+        {
+          "name": "activityCreateCompleted",
+          "descriptor": "Z"
+        }
+      ]
+    }
+  ]
+}
