@@ -26,11 +26,11 @@
         {
           "name": "wvr_client-6.2.0.aar",
           "url": "wvr_client-6.2.0.aar",
-          "size": 10880156,
-          "sha512": "6f1a05312d3e465c4b7425197dde56c1feb85bce6a5d83f95258c7a69be19866683e317cf9b92f15d831436f6bf0eaeb71d95e65bfbd00b8d32fe6463f4982d3",
-          "sha256": "5c2d44eda0695dfa5804d20533b82bea2af0c8c03b3f4d7021f2b61966cb7584",
-          "sha1": "3f0ddc86e92b6c304f9469d10b3a3b424ea3c5dc",
-          "md5": "4635e063fc579142ccadb58b2246c390"
+          "size": 10880730,
+          "sha512": "3001158f57d12081ffca508a6540d4f9969ef69477a94d6a3c487088edb653547c1629dce4ecf348a13837f905267459182306ea65dda1cc7813caf743a455ee",
+          "sha256": "c97db26d6e22385e30f92875b0f0c090a20251a87b9123f6402475ef9fa4e794",
+          "sha1": "2d6a5533108f3d23da0ad512b0c4bc7a9667e819",
+          "md5": "d8a237ca75c2b68adc10ba581fcbe403"
         }
       ]
     },
@@ -55,11 +55,11 @@
         {
           "name": "wvr_client-6.2.0.aar",
           "url": "wvr_client-6.2.0.aar",
-          "size": 10880156,
-          "sha512": "6f1a05312d3e465c4b7425197dde56c1feb85bce6a5d83f95258c7a69be19866683e317cf9b92f15d831436f6bf0eaeb71d95e65bfbd00b8d32fe6463f4982d3",
-          "sha256": "5c2d44eda0695dfa5804d20533b82bea2af0c8c03b3f4d7021f2b61966cb7584",
-          "sha1": "3f0ddc86e92b6c304f9469d10b3a3b424ea3c5dc",
-          "md5": "4635e063fc579142ccadb58b2246c390"
+          "size": 10880730,
+          "sha512": "3001158f57d12081ffca508a6540d4f9969ef69477a94d6a3c487088edb653547c1629dce4ecf348a13837f905267459182306ea65dda1cc7813caf743a455ee",
+          "sha256": "c97db26d6e22385e30f92875b0f0c090a20251a87b9123f6402475ef9fa4e794",
+          "sha1": "2d6a5533108f3d23da0ad512b0c4bc7a9667e819",
+          "md5": "d8a237ca75c2b68adc10ba581fcbe403"
         }
       ]
     }

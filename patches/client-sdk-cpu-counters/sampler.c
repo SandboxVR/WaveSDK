@@ -1,6 +1,7 @@
 // WaveSDK ARM64 CPU sampler and manager history lifecycle.
 #include <stdint.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <stdio.h>
 
 #define INLINE static inline __attribute__((always_inline))
@@ -18,6 +19,21 @@ struct CpuSnapshot {
 enum { RESET_REQUEST = 1, DESTROY_REQUEST = 2, REQUEST_MASK = 3 };
 enum { POLLING_BIT = 1, CLOSED_SLOT = 2 };
 _Static_assert(_Alignof(struct CpuSnapshot) > REQUEST_MASK, "aligned snapshot required");
+
+// Two adjacent CPU history slots in this ARM64 manager form one atomic value.
+// Zero-initialization means no allocation and no previously measured result.
+struct CpuState {
+    uintptr_t history_or_token;
+    uintptr_t percent_plus_one;
+};
+typedef _Atomic(struct CpuState) AtomicCpuState;
+_Static_assert(sizeof(AtomicCpuState) == 16 && _Alignof(AtomicCpuState) == 16,
+               "the Wave manager has a 16-byte aligned pair of history slots");
+_Static_assert(__atomic_always_lock_free(16, 0), "inline atomic publication required");
+
+INLINE int reported_usage(struct CpuState state) {
+    return (int)state.percent_plus_one - 1;
+}
 
 // Use the vendor's C++ allocator, matching unsized delete on manager reset.
 extern void *wave_new_nothrow(size_t bytes, const void *tag) __attribute__((visibility("hidden")));
@@ -84,18 +100,21 @@ INLINE int read_cpu_snapshot(struct CpuSnapshot *sample) {
     return valid;
 }
 
+enum { NEEDS_BASELINE = -1, NEEDS_MORE_TICKS = -2 };
+
 INLINE int cpu_usage(const struct CpuSnapshot *previous, const struct CpuSnapshot *current) {
-    if (previous->present != current->present || !(current->present & 1u)) return -1;
+    if (previous->present != current->present || !(current->present & 1u)) return NEEDS_BASELINE;
 
     double groups[2] = {0, 0};
     double aggregate = 0;
+    int missing_ticks = 0;
     for (unsigned row = 0; row < CPU_ROWS; ++row) {
         if (!(current->present & (1u << row))) continue;
         double busy = 0, idle = 0;
         for (unsigned field = 0; field < CPU_FIELDS; ++field) {
             uint64_t old = previous->ticks[row][field];
             uint64_t now = current->ticks[row][field];
-            if (now < old) return -1;
+            if (now < old) return NEEDS_BASELINE;
             // Subtract before converting. A one-tick change near UINT64_MAX
             // stays exact, and sums or the percentage cannot overflow uint64_t.
             double delta = (double)(now - old);
@@ -103,11 +122,15 @@ INLINE int cpu_usage(const struct CpuSnapshot *previous, const struct CpuSnapsho
             else busy += delta;
         }
         if (row && current->present != ALL_ROWS) continue;
-        if (busy + idle == 0) return -1;
+        if (busy + idle == 0) {
+            missing_ticks = 1;
+            continue;  // Still check every later counter for a decrease.
+        }
         double percent = busy * 100.0 / (busy + idle);
         if (!row) aggregate = percent;
         else groups[(row - 1) / 4] += percent;
     }
+    if (missing_ticks) return NEEDS_MORE_TICKS;
     if (current->present == ALL_ROWS) {
         aggregate = (groups[0] > groups[1] ? groups[0] : groups[1]) / 4.0;
     }
@@ -120,47 +143,52 @@ __attribute__((section(".text.entry"), visibility("hidden")))
 int wave_cpu_usage(void *request) {
     uintptr_t address = (uintptr_t)request;
     unsigned operation = address & REQUEST_MASK;
-    // The vendor performance manager is a function-local static. Its first
-    // history slot outlives both the render call and the JNI lifecycle calls.
-    uintptr_t *slot = (uintptr_t *)((address & ~(uintptr_t)REQUEST_MASK) + 8);
+    // The process-lifetime singleton is 16-byte aligned. Its second and
+    // third history slots are retired together by both manager cleanup paths.
+    AtomicCpuState *slot = (AtomicCpuState *)((address & ~(uintptr_t)REQUEST_MASK) + 16);
+    struct CpuState previous = atomic_load_explicit(slot, memory_order_acquire);
     if (operation) {
-        uintptr_t replacement = operation == RESET_REQUEST ? 0 : CLOSED_SLOT;
-        uintptr_t previous = __atomic_exchange_n(slot, replacement, __ATOMIC_ACQ_REL);
-        if (previous && !(previous & REQUEST_MASK)) wave_delete((void *)previous);
-        return -1;
+        struct CpuState next;
+        do {
+            next = (struct CpuState){.percent_plus_one = previous.percent_plus_one};
+            if (operation == DESTROY_REQUEST) next = (struct CpuState){.history_or_token = CLOSED_SLOT};
+        } while (!atomic_compare_exchange_strong(slot, &previous, next));
+        if (previous.history_or_token && !(previous.history_or_token & REQUEST_MASK))
+            wave_delete((void *)previous.history_or_token);
+        return reported_usage(next);
     }
 
-    uintptr_t previous = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (previous & REQUEST_MASK) return -1;
+    if (previous.history_or_token & REQUEST_MASK) return reported_usage(previous);
 
-    // A poll owns the allocation exclusively from claim to publication. Its
-    // live stack address distinguishes it from polls admitted after a reset.
+    // Only this poll can access its allocation. Keep the last published value
+    // visible to overlapping polls and to reset throughout the procfs read.
     struct CpuSnapshot current;
-    uintptr_t token = (uintptr_t)&current | POLLING_BIT;
-    if (!__atomic_compare_exchange_n(slot, &previous, token, 0,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -1;
+    struct CpuState claim = {
+        .history_or_token = (uintptr_t)&current | POLLING_BIT,
+        .percent_plus_one = previous.percent_plus_one,
+    };
+    if (!atomic_compare_exchange_strong(slot, &previous, claim)) return reported_usage(previous);
 
-    struct CpuSnapshot *history = (struct CpuSnapshot *)previous;
+    struct CpuSnapshot *history = (struct CpuSnapshot *)previous.history_or_token;
     if (!history) {
         history = wave_new_nothrow(sizeof(*history), wave_nothrow_tag);
         if (history) history->present = 0;
     }
-    int usage = -1;
-    if (history) {
-        current = (struct CpuSnapshot){0};
-        if (read_cpu_snapshot(&current)) {
-            usage = cpu_usage(history, &current);
-            *history = current;
-        } else {
-            history->present = 0;
-        }
+
+    struct CpuState next = {.history_or_token = (uintptr_t)history};
+    current = (struct CpuSnapshot){0};
+    if (history && read_cpu_snapshot(&current)) {
+        int measured = cpu_usage(history, &current);
+        next.percent_plus_one = measured >= 0 ? (unsigned)measured + 1 : claim.percent_plus_one;
+        if (measured != NEEDS_MORE_TICKS) *history = current;
+    } else if (history) {
+        history->present = 0;
     }
-    if (!__atomic_compare_exchange_n(slot, &token, (uintptr_t)history, 0,
-                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-        // A lifecycle call retired this poll. Only its owner can free its
-        // allocation, and it cannot overwrite a newer generation's baseline.
+    if (!atomic_compare_exchange_strong(slot, &claim, next)) {
+        // A lifecycle call retired this poll. Discard its private measurement
+        // and return only the value currently published by the manager.
         if (history) wave_delete(history);
-        return -1;
+        return reported_usage(claim);
     }
-    return usage;
+    return reported_usage(next);
 }

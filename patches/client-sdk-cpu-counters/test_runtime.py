@@ -187,12 +187,12 @@ class WaveRuntime:
     def lifecycle(self, entry, owner=OWNER):
         # Run the full vendor init/reset or destroy method on the lifecycle stack.
         # No worker is installed in the fixture. Even an unused plain load of the
-        # first slot in the old cleanup block would race a sampler's atomic update.
+        # state in the vendor cleanup block would race a sampler's atomic update.
         accesses = []
         def record_access(uc, access, address, size, value, data):
             accesses.append(uc.reg_read(reg.UC_ARM64_REG_PC))
         hook = self.uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, record_access,
-                                begin=owner + 8, end=owner + 15)
+                                begin=owner + 16, end=owner + 31)
         try:
             self.call(entry, owner, second_thread=True)
         finally:
@@ -213,9 +213,9 @@ class CounterTests(unittest.TestCase):
     def test_wrap_requires_new_baseline(self):
         self.assertEqual(self.sample(cpu_row('cpu', U64_MAX - 10, U64_MAX - 2)), -1)
         self.assertEqual(self.sample(cpu_row('cpu', U64_MAX - 8, U64_MAX)), 50)
-        self.assertEqual(self.sample(cpu_row('cpu', 3, 5)), -1)
+        self.assertEqual(self.sample(cpu_row('cpu', 3, 5)), 50)
         self.assertEqual(self.sample(cpu_row('cpu', 10, 8)), 70)
-        self.assertEqual(self.sample(cpu_row('cpu', 10, 8)), -1)
+        self.assertEqual(self.sample(cpu_row('cpu', 10, 8)), 70)
 
     def test_sum_and_product_exceed_uint64(self):
         self.assertEqual(self.sample(cpu_row('cpu', 0, 0)), -1)
@@ -237,6 +237,23 @@ class CounterTests(unittest.TestCase):
             for i in range(8))
         self.assertEqual(self.sample(first + 'intr 0\n'), -1)
         self.assertEqual(self.sample(second + 'intr 0\n'), 75)
+
+    def test_zero_tick_core_carries_last_reading_until_all_cores_advance(self):
+        def rows(user, idle):
+            return cpu_row('cpu', user * 8, sum(idle)) + ''.join(
+                cpu_row(f'cpu{i}', user, ticks) for i, ticks in enumerate(idle))
+
+        self.assertEqual(self.sample(rows(0, [0] * 8)), -1)
+        self.assertEqual(self.sample(rows(3, [1] * 8)), 75)
+        # The aggregate shows 0% busy, but cpu7 has no elapsed ticks yet.
+        self.assertEqual(self.sample(rows(3, [2] * 7 + [1])), 75)
+        # Only cpu7 advances on this poll. Use the full elapsed interval.
+        self.assertEqual(self.sample(rows(3, [2] * 8)), 0)
+        self.machine.lifecycle(MANAGER_RESET)
+        self.assertEqual(self.sample(rows(0, [0] * 8)), 0)
+        self.machine.lifecycle(MANAGER_DESTROY)
+        self.machine.lifecycle(MANAGER_RESET)
+        self.assertEqual(self.sample(rows(0, [0] * 8)), -1)
 
     def test_cpu_hotplug_rebaselines_and_read_error_discards_partial_sample(self):
         aggregate = cpu_row('cpu', 10, 8)
@@ -262,13 +279,17 @@ class CounterTests(unittest.TestCase):
     def test_manager_lifecycle_retires_history_and_preserves_other_slot_cleanup(self):
         for operation in (MANAGER_RESET, MANAGER_DESTROY):
             with self.subTest(operation=hex(operation)):
+                self.machine.lifecycle(MANAGER_DESTROY)
+                self.machine.lifecycle(MANAGER_RESET)
                 self.assertEqual(self.sample(cpu_row('cpu', 0, 0)), -1)
                 self.assertEqual(self.sample(cpu_row('cpu', 3, 1)), 75)
-                other = self.machine.alloc(64, HEAP, 0)
-                self.machine.uc.mem_write(OWNER + 16, struct.pack('<Q', other))
+                for offset in (8, 32):  # Vendor allocations on each side of the atomic pair.
+                    other = self.machine.alloc(64, HEAP, 0)
+                    self.machine.uc.mem_write(OWNER + offset, struct.pack('<Q', other))
                 self.machine.lifecycle(operation)
                 self.assertCountEqual(self.machine.freed, self.machine.allocated)
-                self.assertEqual(bytes(self.machine.uc.mem_read(OWNER + 16, 8)), bytes(8))
+                for offset in (8, 32):
+                    self.assertEqual(bytes(self.machine.uc.mem_read(OWNER + offset, 8)), bytes(8))
 
     def test_teardown_during_poll_discards_stale_result(self):
         # Validate the lifecycle wiring before overlapping the simulated threads.
@@ -280,6 +301,8 @@ class CounterTests(unittest.TestCase):
                 self.assertEqual(self.sample(cpu_row('cpu', 9, 3)), 75)
                 held = self.machine.allocated[-1]
 
+                carried = 75 if operation == MANAGER_RESET else -1
+
                 def retire_and_restart():
                     self.machine.lifecycle(operation)
                     self.assertNotIn(held, self.machine.freed)
@@ -288,12 +311,12 @@ class CounterTests(unittest.TestCase):
                         self.assertEqual(self.sample(cpu_row('cpu', 20, 20), second_thread=True), -1)
                         self.assertEqual(len(self.machine.allocated), count)
                         self.machine.lifecycle(MANAGER_RESET)
-                    self.assertEqual(self.sample(cpu_row('cpu', 100, 100), second_thread=True), -1)
+                    self.assertEqual(self.sample(cpu_row('cpu', 100, 100), second_thread=True), carried)
 
                 # The old poll already has a baseline and new counters, but has
                 # not returned from its procfs read when the next session starts.
                 self.machine.interleave = (0x9cf2c0, retire_and_restart)
-                self.assertEqual(self.sample(cpu_row('cpu', 12, 4)), -1)
+                self.assertEqual(self.sample(cpu_row('cpu', 19, 3)), carried)
                 self.assertIn(held, self.machine.freed)
                 self.assertEqual(self.sample(cpu_row('cpu', 101, 103)), 25)
                 self.machine.lifecycle(MANAGER_DESTROY)
@@ -308,6 +331,10 @@ class CounterTests(unittest.TestCase):
         self.assertEqual(self.sample(cpu_row('cpu', 100, 10), OWNER + 512), -1)
         self.assertEqual(self.sample(cpu_row('cpu', 8, 9)), 0)
         self.assertEqual(self.sample(cpu_row('cpu', 103, 10), OWNER + 512), 100)
+        for owner, expected in ((OWNER, 0), (OWNER + 512, 100)):
+            self.machine.lifecycle(MANAGER_RESET, owner)
+            self.machine.lifecycle(MANAGER_RESET, owner)
+            self.assertEqual(self.sample(cpu_row('cpu', 1, 1), owner), expected)
 
 
 if __name__ == '__main__':

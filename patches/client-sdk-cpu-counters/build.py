@@ -14,7 +14,11 @@ from patch_runtime import patch_runtime
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = '560f0725d150546c72f8d6bb3388941ba73305da'
-PATCH7 = 'a38fa1a4335bca59aabb4dde0c2fd3696dfd94ad'
+PREVIOUS_REVISIONS = (
+    '5379c9a31f10e65c7c92386c3510880aaf04f886',  # manager teardown
+    'a38fa1a4335bca59aabb4dde0c2fd3696dfd94ad',  # patch7
+    BASE,
+)
 RUNTIME = 'lib/arm64-v8a/libwvr_runtime.so'
 IDENTITY_CLASSES = (
     'com/sandboxvr/wave/CompositorSettings.class',
@@ -92,7 +96,7 @@ def main():
     outputs = maven_files(aar)
     for rel, data in outputs.items():
         current = (ROOT / rel).read_bytes()
-        if current != data and not (args.apply and current in (original(rel, PATCH7), original(rel))):
+        if current != data and not (args.apply and any(current == original(rel, rev) for rev in PREVIOUS_REVISIONS)):
             raise ValueError(f'Checked-in artifact differs from the expected build: {rel}')
     if args.apply:
         for rel, data in outputs.items():
