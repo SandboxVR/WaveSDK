@@ -90,6 +90,18 @@ def install_sampler(out, image, sections):
     out[BASE_FDE:BASE_FDE + 4 + old_size] = record
 
 
+def install_manager_cleanup(out):
+    # x19 holds the aligned, process-lifetime VRPerformanceManager in both
+    # vendor methods. Route only its first history slot through the sampler.
+    # Each block replaces the original conditional delete and trailing clear.
+    nop = 0xD503201F
+    struct.pack_into("<I", out, 0x6C4EAC, nop)  # remove reset's earlier plain load
+    for address, operation, words in ((0x6C4F34, 1, 3), (0x6C76F0, 2, 4)):
+        add_request = 0x91000260 | (operation << 10)  # add x0, x19, #operation
+        call = 0x94000000 | ((ENTRY - (address + 4)) // 4 & 0x03FFFFFF)
+        struct.pack_into(f"<{words}I", out, address, add_request, call, *([nop] * (words - 2)))
+
+
 def install_build_id(out):
     # patch6 used the old PT_NOTE slot for its VRS mapping. Move the original
     # Android/GNU notes together into that mapping's tail. The freed space at
@@ -153,6 +165,7 @@ def patch_runtime(original: bytes, ndk: Path, work: Path) -> bytes:
     image, sections = compile_sampler(ndk, work)
     out = bytearray(original)
     install_sampler(out, image, sections)
+    install_manager_cleanup(out)
     descriptor = install_build_id(out)
     append_sampler_debug(out, image, sections)
     out[descriptor:descriptor + 20] = hashlib.sha1(out).digest()
