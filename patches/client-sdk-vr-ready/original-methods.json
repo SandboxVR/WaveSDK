@@ -1,0 +1,52 @@
+{
+  "classes": [
+    {
+      "type": "Lcom/htc/vr/sdk/VRActivityDelegate;",
+      "mode": "merge",
+      "jar": true,
+      "methods": [
+        {
+          "name": "originalActivityCreate",
+          "donor_name": "onCreate",
+          "descriptor": "(Landroid/os/Bundle;)V",
+          "action": "add"
+        },
+        {
+          "name": "originalActivityDestroy",
+          "donor_name": "onDestroy",
+          "descriptor": "()V",
+          "action": "add"
+        }
+      ],
+      "fields": []
+    },
+    {
+      "type": "Lcom/htc/vr/sdk/VRActivityDelegate$2;",
+      "mode": "merge",
+      "jar": true,
+      "methods": [
+        {
+          "name": "originalPlatformConnection",
+          "donor_name": "onConnected",
+          "descriptor": "()V",
+          "action": "add"
+        }
+      ],
+      "fields": []
+    },
+    {
+      "type": "Lcom/htc/vr/sdk/wvrvrplatform/WvrVRPlatform;",
+      "mode": "merge",
+      "jar": true,
+      "methods": [
+        {
+          "name": "originalPlatformCreate",
+          "donor_name": "onCreate",
+          "descriptor": "(Landroid/os/Bundle;)V",
+          "action": "add"
+        }
+      ],
+      "fields": []
+    }
+  ]
+}
