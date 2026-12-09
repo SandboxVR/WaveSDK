@@ -91,15 +91,14 @@ def install_sampler(out, image, sections):
 
 
 def install_manager_cleanup(out):
-    # x19 holds the aligned, process-lifetime VRPerformanceManager in both
-    # vendor methods. Route only its first history slot through the sampler.
-    # Each block replaces the original conditional delete and trailing clear.
+    # The native singleton at 0xA3E680 is aligned for a 16-byte atomic. Route
+    # cleanup of its second and third history slots (+16 and +24) through the
+    # same entry as the sampler. The vendor handles each neighboring slot.
     nop = 0xD503201F
-    struct.pack_into("<I", out, 0x6C4EAC, nop)  # remove reset's earlier plain load
-    for address, operation, words in ((0x6C4F34, 1, 3), (0x6C76F0, 2, 4)):
+    for address, operation in ((0x6C4F40, 1), (0x6C7700, 2)):
         add_request = 0x91000260 | (operation << 10)  # add x0, x19, #operation
         call = 0x94000000 | ((ENTRY - (address + 4)) // 4 & 0x03FFFFFF)
-        struct.pack_into(f"<{words}I", out, address, add_request, call, *([nop] * (words - 2)))
+        struct.pack_into("<8I", out, address, add_request, call, *([nop] * 6))
 
 
 def install_build_id(out):

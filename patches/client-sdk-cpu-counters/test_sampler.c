@@ -10,11 +10,7 @@
 #include <string.h>
 #include <unistd.h>
 
-struct Manager {
-    uintptr_t first;
-    uintptr_t slot;
-    uintptr_t tail;
-};
+struct Manager;
 
 struct PendingPoll {
     pthread_t thread;
@@ -49,6 +45,13 @@ static FILE *fixture_open(const char *path, const char *mode) {
 #define fopen fixture_open
 #include "sampler.c"
 #undef fopen
+
+struct Manager {
+    uintptr_t first, neighbor;
+    AtomicCpuState state;
+    uintptr_t tail;
+};
+_Static_assert(offsetof(struct Manager, state) == 16, "match the Wave history slots");
 
 // Invoke the same tagged calls made by the two native manager cleanup paths.
 static void wave_cpu_reset(void *manager) {
@@ -98,9 +101,9 @@ static void test_parser_and_recovery(void) {
     const char *three = "cpu 20 0 0 22 0 0 0\n";
     assert(poll_text(&manager, one) == -1);
     assert(poll_text(&manager, two) == 25);
-    assert(poll_text(&manager, two) == -1);
+    assert(poll_text(&manager, two) == 25);
     assert(poll_text(&manager, three) == 67);
-    assert(poll_text(&manager, one) == -1);  // Reset takes one new baseline.
+    assert(poll_text(&manager, one) == 67);  // Carry the last reading while resetting the counters.
     assert(poll_text(&manager, two) == 25);
 
     const char *invalid[] = {
@@ -128,7 +131,7 @@ static void test_width_and_wrap(void) {
     assert(poll_text(&manager, "cpu 45 0 0 2147483651 0 0 0\n") == 50);
     assert(poll_text(&manager, "cpu 46 0 0 18446744073709551614 0 0 0\n") == 0);
     assert(poll_text(&manager, "cpu 47 0 0 18446744073709551615 0 0 0\n") == 50);
-    assert(poll_text(&manager, "cpu 48 0 0 0 0 0 0\n") == -1);
+    assert(poll_text(&manager, "cpu 48 0 0 0 0 0 0\n") == 50);
     assert(poll_text(&manager, "cpu 51 0 0 1 0 0 0\n") == 75);
     // The sum of deltas exceeds UINT64_MAX, and multiplying it by 100
     // would exceed that limit too. Five busy fields and one idle field grow.
@@ -151,7 +154,7 @@ static void test_clusters_and_topology(void) {
         "cpu 40 0 0 40 0 0 0\ncpu4 10 0 0 0 0 0 0\ncpu1 1 0 0 9 0 0 0\n"
         "cpu2 2 0 0 8 0 0 0\ncpu3 3 0 0 7 0 0 0\ncpu0 0 0 0 10 0 0 0\n"
         "cpu5 9 0 0 1 0 0 0\ncpu6 8 0 0 2 0 0 0\ncpu7 7 0 0 3 0 0 0\n") == 85);
-    assert(poll_text(&manager, "cpu 42 0 0 46 0 0 0\ncpu1 3 0 0 15 0 0 0\n") == -1);
+    assert(poll_text(&manager, "cpu 42 0 0 46 0 0 0\ncpu1 3 0 0 15 0 0 0\n") == 85);
     assert(poll_text(&manager, "cpu 44 0 0 52 0 0 0\ncpu1 5 0 0 21 0 0 0\n") == 25);
     wave_cpu_destroy(&manager);
 }
@@ -167,7 +170,7 @@ static void test_manager_lifecycle(void) {
     assert(poll_text(&b, two) == -1);
     assert(poll_text(&a, two) == 25);
     wave_cpu_reset(&a);
-    assert(poll_text(&a, two) == -1);
+    assert(poll_text(&a, two) == 25);
     assert(poll_text(&b, "cpu 15 0 0 128 0 0 0\n") == 50);
     wave_cpu_destroy(&a);
     wave_cpu_destroy(&b);
@@ -199,25 +202,26 @@ static int finish_read(struct PendingPoll *poll) {
     return poll->result;
 }
 
-static void assert_poll_skipped(struct Manager *manager) {
+static void assert_poll_without_io(struct Manager *manager, int expected) {
     unsigned before = open_calls;
-    assert(poll_text(manager, "cpu 20 0 0 20 0 0 0\n") == -1);
+    assert(poll_text(manager, "cpu 20 0 0 20 0 0 0\n") == expected);
     assert(open_calls == before);
 }
 
 static void test_destroy_during_read(void) {
     struct Manager manager = {0};
     assert(poll_text(&manager, "cpu 10 0 0 10 0 0 0\n") == -1);
-    struct PendingPoll old = {.manager = &manager, .text = "cpu 12 0 0 12 0 0 0\n"};
+    assert(poll_text(&manager, "cpu 11 0 0 13 0 0 0\n") == 25);
+    struct PendingPoll old = {.manager = &manager, .text = "cpu 20 0 0 14 0 0 0\n"};
     park_at_read(&old);
     unsigned before = releases;
-    assert_poll_skipped(&manager);
+    assert_poll_without_io(&manager, 25);
     wave_cpu_destroy(&manager);
     assert(releases == before);
-    assert_poll_skipped(&manager);
+    assert_poll_without_io(&manager, -1);
     assert(finish_read(&old) == -1);
     assert(releases == before + 1);
-    assert_poll_skipped(&manager);
+    assert_poll_without_io(&manager, -1);
     wave_cpu_destroy(&manager);
     assert(allocations == releases);
 }
@@ -225,24 +229,26 @@ static void test_destroy_during_read(void) {
 static void test_new_poll_before_old_finishes(int destroy_first) {
     struct Manager manager = {0};
     assert(poll_text(&manager, "cpu 10 0 0 10 0 0 0\n") == -1);
-    struct PendingPoll old = {.manager = &manager, .text = "cpu 12 0 0 12 0 0 0\n"};
+    assert(poll_text(&manager, "cpu 11 0 0 13 0 0 0\n") == 25);
+    struct PendingPoll old = {.manager = &manager, .text = "cpu 20 0 0 14 0 0 0\n"};
     struct PendingPoll fresh = {.manager = &manager, .text = "cpu 80 0 0 10 0 0 0\n"};
     park_at_read(&old);
     unsigned before = releases;
     if (destroy_first) {
         wave_cpu_destroy(&manager);
-        assert_poll_skipped(&manager);
+        assert_poll_without_io(&manager, -1);
     }
     wave_cpu_reset(&manager);
     assert(releases == before);
     park_at_read(&fresh);
 
+    int carried = destroy_first ? -1 : 25;
     // An obsolete completion must neither publish the old baseline nor release
     // the new poll's claim on the same manager address.
-    assert(finish_read(&old) == -1);
+    assert(finish_read(&old) == carried);
     assert(releases == before + 1);
-    assert_poll_skipped(&manager);
-    assert(finish_read(&fresh) == -1);
+    assert_poll_without_io(&manager, carried);
+    assert(finish_read(&fresh) == carried);
     assert(poll_text(&manager, "cpu 83 0 0 11 0 0 0\n") == 75);
     wave_cpu_destroy(&manager);
     assert(allocations == releases);
