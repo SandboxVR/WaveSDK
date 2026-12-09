@@ -1,5 +1,4 @@
-// WaveSDK ARM64 CPU sampler. Keep the original int-returning ABI and the
-// sampler object's ownership of history, including its operator-delete cleanup.
+// WaveSDK ARM64 CPU sampler and manager history lifecycle.
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -14,10 +13,11 @@ struct CpuSnapshot {
     unsigned present;
 };
 
-struct CpuHistory {
-    struct CpuSnapshot previous;
-    unsigned char sampling;
-};
+// Aligned manager pointers are the unchanged vendor sampling ABI. The two
+// internal cleanup calls tag their manager argument to use the same entry.
+enum { RESET_REQUEST = 1, DESTROY_REQUEST = 2, REQUEST_MASK = 3 };
+enum { POLLING_BIT = 1, CLOSED_SLOT = 2 };
+_Static_assert(_Alignof(struct CpuSnapshot) > REQUEST_MASK, "aligned snapshot required");
 
 // Use the vendor's C++ allocator, matching unsized delete on manager reset.
 extern void *wave_new_nothrow(size_t bytes, const void *tag) __attribute__((visibility("hidden")));
@@ -117,36 +117,50 @@ INLINE int cpu_usage(const struct CpuSnapshot *previous, const struct CpuSnapsho
 #if defined(__ANDROID__)
 __attribute__((section(".text.entry"), visibility("hidden")))
 #endif
-int wave_cpu_usage(void *owner) {
-    // The SDK owns nine nullable allocations at owner + 8..72. Its reset and
-    // teardown use unsized operator delete. One block in the first slot holds
-    // the entire snapshot, so a partial read cannot advance individual rows.
-    struct CpuHistory **slot = (struct CpuHistory **)((char *)owner + 8);
-    struct CpuHistory *history = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (!history) {
-        struct CpuHistory *candidate = wave_new_nothrow(sizeof(*candidate), wave_nothrow_tag);
-        if (!candidate) return -1;
-        candidate->previous.present = 0;
-        candidate->sampling = 0;
-        if (__atomic_compare_exchange_n(slot, &history, candidate, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            history = candidate;
-        } else {
-            wave_delete(candidate);
-        }
+int wave_cpu_usage(void *request) {
+    uintptr_t address = (uintptr_t)request;
+    unsigned operation = address & REQUEST_MASK;
+    // The vendor performance manager is a function-local static. Its first
+    // history slot outlives both the render call and the JNI lifecycle calls.
+    uintptr_t *slot = (uintptr_t *)((address & ~(uintptr_t)REQUEST_MASK) + 8);
+    if (operation) {
+        uintptr_t replacement = operation == RESET_REQUEST ? 0 : CLOSED_SLOT;
+        uintptr_t previous = __atomic_exchange_n(slot, replacement, __ATOMIC_ACQ_REL);
+        if (previous && !(previous & REQUEST_MASK)) wave_delete((void *)previous);
+        return -1;
     }
 
-    // The adaptive-quality worker and the performance reporter share a manager.
-    // A concurrent poll skips this interval instead of racing the baseline.
-    if (__atomic_test_and_set(&history->sampling, __ATOMIC_ACQUIRE)) return -1;
-    struct CpuSnapshot current = {0};
-    int usage = -1;
-    if (read_cpu_snapshot(&current)) {
-        usage = cpu_usage(&history->previous, &current);
-        history->previous = current;
-    } else {
-        history->previous.present = 0;
+    uintptr_t previous = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (previous & REQUEST_MASK) return -1;
+
+    // A poll owns the allocation exclusively from claim to publication. Its
+    // live stack address distinguishes it from polls admitted after a reset.
+    struct CpuSnapshot current;
+    uintptr_t token = (uintptr_t)&current | POLLING_BIT;
+    if (!__atomic_compare_exchange_n(slot, &previous, token, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -1;
+
+    struct CpuSnapshot *history = (struct CpuSnapshot *)previous;
+    if (!history) {
+        history = wave_new_nothrow(sizeof(*history), wave_nothrow_tag);
+        if (history) history->present = 0;
     }
-    __atomic_clear(&history->sampling, __ATOMIC_RELEASE);
+    int usage = -1;
+    if (history) {
+        current = (struct CpuSnapshot){0};
+        if (read_cpu_snapshot(&current)) {
+            usage = cpu_usage(history, &current);
+            *history = current;
+        } else {
+            history->present = 0;
+        }
+    }
+    if (!__atomic_compare_exchange_n(slot, &token, (uintptr_t)history, 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        // A lifecycle call retired this poll. Only its owner can free its
+        // allocation, and it cannot overwrite a newer generation's baseline.
+        if (history) wave_delete(history);
+        return -1;
+    }
     return usage;
 }

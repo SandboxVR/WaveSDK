@@ -6,11 +6,14 @@ import struct
 import unittest
 import zipfile
 
-from unicorn import Uc, UC_ARCH_ARM64, UC_HOOK_CODE, UC_MODE_ARM
+from unicorn import Uc, UC_ARCH_ARM64, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MODE_ARM
 from unicorn import arm64_const as reg
 
 
 ENTRY = 0x6C6070
+NEXT_FUNCTION = 0x6C6A40
+MANAGER_RESET = 0x6C4E78
+MANAGER_DESTROY = 0x6C7690
 NOTHROW_GOT = 0xA24998
 STACK = 0x10000000
 OWNER = 0x20000000
@@ -62,6 +65,7 @@ class WaveRuntime:
         self.file_open = False
         self.read_error = False
         self.alloc_fail = False
+        self.allocated = []
         self.freed = []
         self.interleave = None
         self.interleaved_result = None
@@ -71,7 +75,8 @@ class WaveRuntime:
         for address, method in {
                 0x9cf2b0: self.fopen, 0x9cf940: self.fgets, 0x9cf2c0: self.fclose,
                 0x9e9b20: self.ferror, 0x9e6300: self.alloc, 0x9cda30: self.memcpy,
-                0x9ce200: self.memset, 0x9cd5a0: self.delete}.items():
+                0x9ce200: self.memset, 0x9cd5a0: self.delete,
+                0x9cd5c0: lambda *_: 0}.items():  # __android_log_print in manager lifecycle
             self.uc.hook_add(UC_HOOK_CODE, self._external, method, begin=address, end=address)
 
     def _external(self, uc, address, size, method):
@@ -123,11 +128,12 @@ class WaveRuntime:
             return 0
         p = self.heap_next
         self.heap_next += (size + 15) & -16
+        self.allocated.append(p)
         self.uc.mem_write(p, b'\xa5' * size)
         return p
 
     def delete(self, ptr, _a, _b):
-        assert HEAP + 16 <= ptr < self.heap_next and ptr not in self.freed
+        assert ptr in self.allocated and ptr not in self.freed
         self.freed.append(ptr)
         return 0
 
@@ -141,9 +147,8 @@ class WaveRuntime:
             self.uc.mem_write(dst, bytes([value & 255]) * count)
         return dst
 
-    def sample(self, text, owner=OWNER, second_thread=False):
-        self.data = None if text is None else text.encode('ascii')
-        # The original caller passes only the Wave object. Seed callee-saved
+    def call(self, entry, owner, second_thread):
+        # The original callers pass only the Wave object. Seed callee-saved
         # registers, Android's reserved x18 and the stack pointer.
         keep = {x: 0xa1230000 + i for i, x in enumerate(X[18:30])}
         keep.update({d: 0xabcd0000 + i for i, d in enumerate(D[8:16])})
@@ -152,23 +157,47 @@ class WaveRuntime:
             self.uc.reg_write(register, value)
         self.uc.reg_write(X[0], owner)
         self.uc.reg_write(X[30], STOP)
-        self.uc.emu_start(ENTRY, STOP, count=500_000)
+        self.uc.emu_start(entry, STOP, count=500_000)
         if self.paused:
-            # Suspend this call at an external boundary; run a second sampler
-            # on its own stack against the same object's memory, then resume.
-            address, other_text = self.interleave
+            # Share the mapped manager, retaining the interrupted thread's registers.
+            address, action = self.interleave
             self.paused = False
             self.interleave = None
-            saved, data, cursor = self.uc.context_save(), self.data, self.cursor
-            self.interleaved_result = self.sample(other_text, owner, second_thread=True)
+            saved = self.uc.context_save()
+            self.interleaved_result = action()
             self.uc.context_restore(saved)
-            self.data, self.cursor = data, cursor
             self.uc.emu_start(address, STOP, count=500_000)
-        assert self.uc.reg_read(reg.UC_ARM64_REG_PC) == STOP, 'Sampler failed to return to caller'
-        assert not self.file_open, 'Sampler leaked the file handle'
+        assert self.uc.reg_read(reg.UC_ARM64_REG_PC) == STOP, 'Wave method failed to return to caller'
         for register, value in keep.items():
             assert self.uc.reg_read(register) == value, f'ABI clobber at register {register}'
         return struct.unpack('<i', struct.pack('<I', self.uc.reg_read(X[0]) & 0xffffffff))[0]
+
+    def sample(self, text, owner=OWNER, second_thread=False):
+        # A nested poll opens a separate fixture stream while the first poll is suspended.
+        outer_stream = self.data, self.cursor, self.file_open
+        self.data = None if text is None else text.encode('ascii')
+        self.cursor, self.file_open = 0, False
+        try:
+            result = self.call(ENTRY, owner, second_thread)
+            assert not self.file_open, 'Sampler leaked the file handle'
+            return result
+        finally:
+            self.data, self.cursor, self.file_open = outer_stream
+
+    def lifecycle(self, entry, owner=OWNER):
+        # Run the full vendor init/reset or destroy method on the lifecycle stack.
+        # No worker is installed in the fixture. Even an unused plain load of the
+        # first slot in the old cleanup block would race a sampler's atomic update.
+        accesses = []
+        def record_access(uc, access, address, size, value, data):
+            accesses.append(uc.reg_read(reg.UC_ARM64_REG_PC))
+        hook = self.uc.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, record_access,
+                                begin=owner + 8, end=owner + 15)
+        try:
+            self.call(entry, owner, second_thread=True)
+        finally:
+            self.uc.hook_del(hook)
+        assert accesses and all(ENTRY <= pc < NEXT_FUNCTION for pc in accesses), accesses
 
 
 class CounterTests(unittest.TestCase):
@@ -221,14 +250,55 @@ class CounterTests(unittest.TestCase):
         self.assertEqual(self.sample(next_rows), -1)
 
     def test_two_cold_callers_and_contention_during_sampling(self):
-        self.machine.interleave = (0x9e6300, cpu_row('cpu', 0, 0))
-        self.assertEqual(self.sample(cpu_row('cpu', 3, 2)), 60)
+        self.machine.interleave = (0x9e6300, lambda: self.sample(cpu_row('cpu', 0, 0), second_thread=True))
+        self.assertEqual(self.sample(cpu_row('cpu', 3, 2)), -1)
         self.assertEqual(self.machine.interleaved_result, -1)
-        self.assertEqual(len(self.machine.freed), 1)
-        self.machine.interleave = (0x9cf2b0, cpu_row('cpu', 80, 80))
+        self.assertEqual(len(self.machine.allocated), 1)
+        self.machine.interleave = (0x9cf2b0, lambda: self.sample(cpu_row('cpu', 80, 80), second_thread=True))
         self.assertEqual(self.sample(cpu_row('cpu', 4, 5)), 25)
         self.assertEqual(self.machine.interleaved_result, -1)
         self.assertEqual(self.sample(cpu_row('cpu', 6, 7)), 50)
+
+    def test_manager_lifecycle_retires_history_and_preserves_other_slot_cleanup(self):
+        for operation in (MANAGER_RESET, MANAGER_DESTROY):
+            with self.subTest(operation=hex(operation)):
+                self.assertEqual(self.sample(cpu_row('cpu', 0, 0)), -1)
+                self.assertEqual(self.sample(cpu_row('cpu', 3, 1)), 75)
+                other = self.machine.alloc(64, HEAP, 0)
+                self.machine.uc.mem_write(OWNER + 16, struct.pack('<Q', other))
+                self.machine.lifecycle(operation)
+                self.assertCountEqual(self.machine.freed, self.machine.allocated)
+                self.assertEqual(bytes(self.machine.uc.mem_read(OWNER + 16, 8)), bytes(8))
+
+    def test_teardown_during_poll_discards_stale_result(self):
+        # Validate the lifecycle wiring before overlapping the simulated threads.
+        self.machine.lifecycle(MANAGER_DESTROY)
+        self.machine.lifecycle(MANAGER_RESET)
+        for operation in (MANAGER_RESET, MANAGER_DESTROY):
+            with self.subTest(operation=hex(operation)):
+                self.assertEqual(self.sample(cpu_row('cpu', 0, 0)), -1)
+                self.assertEqual(self.sample(cpu_row('cpu', 9, 3)), 75)
+                held = self.machine.allocated[-1]
+
+                def retire_and_restart():
+                    self.machine.lifecycle(operation)
+                    self.assertNotIn(held, self.machine.freed)
+                    if operation == MANAGER_DESTROY:
+                        count = len(self.machine.allocated)
+                        self.assertEqual(self.sample(cpu_row('cpu', 20, 20), second_thread=True), -1)
+                        self.assertEqual(len(self.machine.allocated), count)
+                        self.machine.lifecycle(MANAGER_RESET)
+                    self.assertEqual(self.sample(cpu_row('cpu', 100, 100), second_thread=True), -1)
+
+                # The old poll already has a baseline and new counters, but has
+                # not returned from its procfs read when the next session starts.
+                self.machine.interleave = (0x9cf2c0, retire_and_restart)
+                self.assertEqual(self.sample(cpu_row('cpu', 12, 4)), -1)
+                self.assertIn(held, self.machine.freed)
+                self.assertEqual(self.sample(cpu_row('cpu', 101, 103)), 25)
+                self.machine.lifecycle(MANAGER_DESTROY)
+                self.assertCountEqual(self.machine.freed, self.machine.allocated)
+                self.machine.lifecycle(MANAGER_RESET)
 
     def test_allocation_failure_and_independent_owners(self):
         self.machine.alloc_fail = True

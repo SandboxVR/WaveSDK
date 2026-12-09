@@ -2,14 +2,45 @@
 // ownership, state transitions, and arithmetic all run without substitution.
 #include <assert.h>
 #include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-static FILE *input;
+struct Manager {
+    uintptr_t first;
+    uintptr_t slot;
+    uintptr_t tail;
+};
+
+struct PendingPoll {
+    pthread_t thread;
+    struct Manager *manager;
+    const char *text;
+    int entered, released, result;
+};
+
+static pthread_mutex_t read_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t read_changed = PTHREAD_COND_INITIALIZER;
+static _Thread_local struct PendingPoll *pending;
+static _Thread_local FILE *input;
+static _Thread_local unsigned open_calls;
+
 static FILE *fixture_open(const char *path, const char *mode) {
     assert(strcmp(path, "/proc/stat") == 0 && strcmp(mode, "re") == 0);
+    ++open_calls;
+    if (pending) {
+        assert(pthread_mutex_lock(&read_mutex) == 0);
+        pending->entered = 1;
+        assert(pthread_cond_broadcast(&read_changed) == 0);
+        while (!pending->released) {
+            assert(pthread_cond_wait(&read_changed, &read_mutex) == 0);
+        }
+        assert(pthread_mutex_unlock(&read_mutex) == 0);
+    }
     FILE *next = input;
     input = NULL;
     return next;
@@ -19,20 +50,31 @@ static FILE *fixture_open(const char *path, const char *mode) {
 #include "sampler.c"
 #undef fopen
 
+// Invoke the same tagged calls made by the two native manager cleanup paths.
+static void wave_cpu_reset(void *manager) {
+    wave_cpu_usage((void *)((uintptr_t)manager | RESET_REQUEST));
+}
+
+static void wave_cpu_destroy(void *manager) {
+    wave_cpu_usage((void *)((uintptr_t)manager | DESTROY_REQUEST));
+}
+
 static const char tag;
 const void *const wave_nothrow_tag = &tag;
 static int fail_allocation;
+static atomic_uint allocations, releases;
 void *wave_new_nothrow(size_t size, const void *value) {
     assert(value == &tag);
-    return fail_allocation ? NULL : malloc(size);
+    if (fail_allocation) return NULL;
+    void *allocation = malloc(size);
+    assert(allocation);
+    ++allocations;
+    return allocation;
 }
-void wave_delete(void *allocation) { free(allocation); }
-
-struct Manager {
-    uintptr_t first;
-    struct CpuHistory *history;
-    uintptr_t tail;
-};
+void wave_delete(void *allocation) {
+    if (allocation) ++releases;
+    free(allocation);
+}
 
 static int poll_text(struct Manager *manager, const char *text) {
     if (text) {
@@ -77,7 +119,7 @@ static void test_parser_and_recovery(void) {
         assert(poll_text(&manager, one) == -1);
         assert(poll_text(&manager, two) == 25);
     }
-    wave_delete(manager.history);
+    wave_cpu_destroy(&manager);
 }
 
 static void test_width_and_wrap(void) {
@@ -95,7 +137,7 @@ static void test_width_and_wrap(void) {
     snprintf(huge, sizeof(huge), "cpu %s %s %s %s %s %s 0\n",
              max64, max64, max64, max64, max64, max64);
     assert(poll_text(&manager, huge) == 83);
-    wave_delete(manager.history);
+    wave_cpu_destroy(&manager);
 }
 
 static void test_clusters_and_topology(void) {
@@ -111,7 +153,7 @@ static void test_clusters_and_topology(void) {
         "cpu5 9 0 0 1 0 0 0\ncpu6 8 0 0 2 0 0 0\ncpu7 7 0 0 3 0 0 0\n") == 85);
     assert(poll_text(&manager, "cpu 42 0 0 46 0 0 0\ncpu1 3 0 0 15 0 0 0\n") == -1);
     assert(poll_text(&manager, "cpu 44 0 0 52 0 0 0\ncpu1 5 0 0 21 0 0 0\n") == 25);
-    wave_delete(manager.history);
+    wave_cpu_destroy(&manager);
 }
 
 static void test_manager_lifecycle(void) {
@@ -119,21 +161,91 @@ static void test_manager_lifecycle(void) {
     const char *one = "cpu 12 0 0 123 0 0 0\n";
     const char *two = "cpu 13 0 0 126 0 0 0\n";
     fail_allocation = 1;
-    assert(poll_text(&a, one) == -1 && !a.history);
+    assert(poll_text(&a, one) == -1);
     fail_allocation = 0;
     assert(poll_text(&a, one) == -1);
     assert(poll_text(&b, two) == -1);
-    assert(a.history != b.history);
-    a.history->sampling = 1;
-    assert(poll_text(&a, two) == -1);
-    a.history->sampling = 0;
     assert(poll_text(&a, two) == 25);
-    assert(a.first == 123 && a.tail == 456);
-    wave_delete(a.history);
-    a.history = NULL;
+    wave_cpu_reset(&a);
     assert(poll_text(&a, two) == -1);
-    wave_delete(a.history);
-    wave_delete(b.history);
+    assert(poll_text(&b, "cpu 15 0 0 128 0 0 0\n") == 50);
+    wave_cpu_destroy(&a);
+    wave_cpu_destroy(&b);
+    assert(a.first == 123 && a.tail == 456);
+    assert(allocations == releases);
+}
+
+static void *run_poll(void *arg) {
+    pending = arg;
+    pending->result = poll_text(pending->manager, pending->text);
+    return NULL;
+}
+
+static void park_at_read(struct PendingPoll *poll) {
+    assert(pthread_mutex_lock(&read_mutex) == 0);
+    assert(pthread_create(&poll->thread, NULL, run_poll, poll) == 0);
+    while (!poll->entered) {
+        assert(pthread_cond_wait(&read_changed, &read_mutex) == 0);
+    }
+    assert(pthread_mutex_unlock(&read_mutex) == 0);
+}
+
+static int finish_read(struct PendingPoll *poll) {
+    assert(pthread_mutex_lock(&read_mutex) == 0);
+    poll->released = 1;
+    assert(pthread_cond_broadcast(&read_changed) == 0);
+    assert(pthread_mutex_unlock(&read_mutex) == 0);
+    assert(pthread_join(poll->thread, NULL) == 0);
+    return poll->result;
+}
+
+static void assert_poll_skipped(struct Manager *manager) {
+    unsigned before = open_calls;
+    assert(poll_text(manager, "cpu 20 0 0 20 0 0 0\n") == -1);
+    assert(open_calls == before);
+}
+
+static void test_destroy_during_read(void) {
+    struct Manager manager = {0};
+    assert(poll_text(&manager, "cpu 10 0 0 10 0 0 0\n") == -1);
+    struct PendingPoll old = {.manager = &manager, .text = "cpu 12 0 0 12 0 0 0\n"};
+    park_at_read(&old);
+    unsigned before = releases;
+    assert_poll_skipped(&manager);
+    wave_cpu_destroy(&manager);
+    assert(releases == before);
+    assert_poll_skipped(&manager);
+    assert(finish_read(&old) == -1);
+    assert(releases == before + 1);
+    assert_poll_skipped(&manager);
+    wave_cpu_destroy(&manager);
+    assert(allocations == releases);
+}
+
+static void test_new_poll_before_old_finishes(int destroy_first) {
+    struct Manager manager = {0};
+    assert(poll_text(&manager, "cpu 10 0 0 10 0 0 0\n") == -1);
+    struct PendingPoll old = {.manager = &manager, .text = "cpu 12 0 0 12 0 0 0\n"};
+    struct PendingPoll fresh = {.manager = &manager, .text = "cpu 80 0 0 10 0 0 0\n"};
+    park_at_read(&old);
+    unsigned before = releases;
+    if (destroy_first) {
+        wave_cpu_destroy(&manager);
+        assert_poll_skipped(&manager);
+    }
+    wave_cpu_reset(&manager);
+    assert(releases == before);
+    park_at_read(&fresh);
+
+    // An obsolete completion must neither publish the old baseline nor release
+    // the new poll's claim on the same manager address.
+    assert(finish_read(&old) == -1);
+    assert(releases == before + 1);
+    assert_poll_skipped(&manager);
+    assert(finish_read(&fresh) == -1);
+    assert(poll_text(&manager, "cpu 83 0 0 11 0 0 0\n") == 75);
+    wave_cpu_destroy(&manager);
+    assert(allocations == releases);
 }
 
 int main(void) {
@@ -141,6 +253,11 @@ int main(void) {
     test_width_and_wrap();
     test_clusters_and_topology();
     test_manager_lifecycle();
-    puts("PASS: Wave CPU snapshots, interval arithmetic, topology and ownership");
+    alarm(30);  // Bound a teardown regression that waits for a parked read.
+    test_destroy_during_read();
+    test_new_poll_before_old_finishes(0);
+    test_new_poll_before_old_finishes(1);
+    alarm(0);
+    puts("PASS: Wave CPU snapshots, interval arithmetic, topology and concurrent teardown");
     return 0;
 }

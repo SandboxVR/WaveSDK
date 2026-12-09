@@ -14,6 +14,7 @@ from patch_runtime import patch_runtime
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = '560f0725d150546c72f8d6bb3388941ba73305da'
+PATCH7 = 'a38fa1a4335bca59aabb4dde0c2fd3696dfd94ad'
 RUNTIME = 'lib/arm64-v8a/libwvr_runtime.so'
 IDENTITY_CLASSES = (
     'com/sandboxvr/wave/CompositorSettings.class',
@@ -24,8 +25,8 @@ pack = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pack)
 
 
-def original(path):
-    return subprocess.check_output(['git', 'show', f'{BASE}:{path.as_posix()}'], cwd=ROOT)
+def original(path, revision=BASE):
+    return subprocess.check_output(['git', 'show', f'{revision}:{path.as_posix()}'], cwd=ROOT)
 
 
 def replace_members(archive, replacements):
@@ -77,7 +78,7 @@ def maven_files(aar):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--apply', action='store_true', help='write the verified patch7 Maven artifacts')
+    parser.add_argument('--apply', action='store_true', help='write the verified Maven artifacts')
     parser.add_argument('--ndk', type=Path, help='Android NDK 25.1.8937393 directory')
     args = parser.parse_args()
     ndk = args.ndk or os.environ.get('ANDROID_NDK_HOME')
@@ -91,7 +92,7 @@ def main():
     outputs = maven_files(aar)
     for rel, data in outputs.items():
         current = (ROOT / rel).read_bytes()
-        if current != data and not (args.apply and current == original(rel)):
+        if current != data and not (args.apply and current in (original(rel, PATCH7), original(rel))):
             raise ValueError(f'Checked-in artifact differs from the expected build: {rel}')
     if args.apply:
         for rel, data in outputs.items():
