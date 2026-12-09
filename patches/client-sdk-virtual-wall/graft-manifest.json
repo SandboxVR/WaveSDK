@@ -1,0 +1,25 @@
+{
+  "classes": [
+    {
+      "type": "Lcom/htc/vr/sdk/VRConfigServiceConnector;",
+      "mode": "merge",
+      "methods": [
+        {"name": "requestWallConfigUpdate", "descriptor": "()V", "action": "add"},
+        {"name": "requestWallClientUpdate", "descriptor": "()V", "action": "add"},
+        {"name": "wallHandlerReady", "descriptor": "(Landroid/os/Handler;)V", "action": "add"},
+        {"name": "wallServiceReady", "descriptor": "(Landroid/os/IBinder;)V", "action": "add"},
+        {"name": "wallServiceGone", "descriptor": "()V", "action": "add"},
+        {"name": "retireWallUpdates", "descriptor": "()V", "action": "add"},
+        {"name": "scheduleWallUpdate", "descriptor": "(Z)V", "action": "add"},
+        {"name": "cancelQueuedWallUpdate", "descriptor": "()V", "action": "add"},
+        {"name": "runWallUpdate", "descriptor": "(Lcom/htc/vr/sdk/VRConfigServiceConnector$WallUpdate;)V", "action": "add"}
+      ],
+      "fields": [
+        {"name": "wallPending", "descriptor": "Z"},
+        {"name": "wallRetired", "descriptor": "Z"},
+        {"name": "queuedWallUpdate", "descriptor": "Lcom/htc/vr/sdk/VRConfigServiceConnector$WallUpdate;"}
+      ]
+    },
+    {"type": "Lcom/htc/vr/sdk/VRConfigServiceConnector$WallUpdate;", "mode": "add"}
+  ]
+}
