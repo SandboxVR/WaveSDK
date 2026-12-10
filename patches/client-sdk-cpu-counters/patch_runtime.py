@@ -1,4 +1,4 @@
-"""Replace the CPU sampler in the exact Wave patch6 ARM64 runtime."""
+"""Build both CPU readers into their original entries in the Wave ARM64 runtime."""
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -13,6 +13,8 @@ spec.loader.exec_module(elf)
 BASE_SHA256 = "a94a0fc111d3d94c9c4f4b1be13c36076d987399304862af30f02515b2951ef2"
 ENTRY = 0x6C6070
 NEXT_FUNCTION = 0x6C6A40
+METRIC_ENTRY = 0x5FA100
+METRIC_END = 0x5FAB1C
 # Existing, dynamically relocated libc and C++ ABI imports in this exact image.
 IMPORTS = {
     "memcpy": 0x9CDA30, "memset": 0x9CE200, "fopen": 0x9CF2B0, "fclose": 0x9CF2C0,
@@ -23,6 +25,7 @@ PHDR = struct.Struct("<IIQQQQQQ")
 SHDR = struct.Struct("<IIQQQQIIQQ")
 BASE_CIE = 0x3D0F40
 BASE_FDE = 0x47D0BC
+METRIC_FDE = 0x46AB58
 
 
 def section_bytes(image, header):
@@ -33,9 +36,11 @@ def section_bytes(image, header):
 def compile_sampler(ndk, work):
     toolchain = elf.ndk_bin(ndk)
     work.mkdir(parents=True, exist_ok=True)
-    obj, script, linked = (work / n for n in ("sampler.o", "sampler.ld", "sampler.elf"))
+    script, linked = work / "sampler.ld", work / "sampler.elf"
     script.write_text("\n".join(f"{name} = {addr:#x};" for name, addr in IMPORTS.items()) + f"""
 SECTIONS {{
+  . = {METRIC_ENTRY:#x};
+  .text.vrmetric : {{ KEEP(*(.text.vrmetric)) }}
   . = {ENTRY:#x};
   .text : {{ KEEP(*(.text.entry)) *(.text .text.*) }}
   .rodata : {{ *(.rodata .rodata.*) }}
@@ -43,51 +48,67 @@ SECTIONS {{
   /DISCARD/ : {{ *(.comment .note.*) }}
 }}
 """)
-    subprocess.run([elf.executable(toolchain, "clang"), "--target=aarch64-linux-android29", "-std=c11",
-                    "-Oz", "-mno-outline-atomics", "-ffreestanding", "-fPIC", "-fstack-protector-strong", "-fno-omit-frame-pointer",
-                    "-fasynchronous-unwind-tables", "-gline-tables-only", "-gdwarf-4",
-                    "-fdebug-compilation-dir=WaveSDK/patches/client-sdk-cpu-counters",
-                    f"-fdebug-prefix-map={toolchain.parent}=android-ndk",
-                    "-Wall", "-Wextra", "-Werror", "-c", "sampler.c", "-o", obj], cwd=HERE, check=True)
+    objects = []
+    for source in ("sampler.c", "vrmetric.c"):
+        obj = work / Path(source).with_suffix(".o")
+        subprocess.run([elf.executable(toolchain, "clang"), "--target=aarch64-linux-android29", "-std=c11",
+                        "-Oz", "-mno-outline-atomics", "-ffreestanding", "-fPIC", "-fstack-protector-strong", "-fno-omit-frame-pointer",
+                        "-fasynchronous-unwind-tables", "-gline-tables-only", "-gdwarf-4",
+                        "-fdebug-compilation-dir=WaveSDK/patches/client-sdk-cpu-counters",
+                        f"-fdebug-prefix-map={toolchain.parent}=android-ndk",
+                        "-Wall", "-Wextra", "-Werror", "-c", source, "-o", obj], cwd=HERE, check=True)
+        objects.append(obj)
     subprocess.run([elf.executable(toolchain, "ld.lld"), "--no-undefined", "--build-id=none",
-                    "-e", "wave_cpu_usage", "-T", script, obj, "-o", linked], check=True)
+                    "-e", "wave_cpu_usage", "-T", script, *objects, "-o", linked], check=True)
     image = linked.read_bytes()
     sections = elf.elf_sections(image)
     alloc = {name for name, hdr in sections.items() if hdr[2] & 2 and hdr[5]}
-    if alloc != {".text", ".rodata", ".eh_frame"} or elf.elf_symbols(image)["wave_cpu_usage"] != ENTRY:
+    symbols = elf.elf_symbols(image)
+    if (alloc != {".text.vrmetric", ".text", ".rodata", ".eh_frame"} or
+            symbols["wave_cpu_usage"] != ENTRY or symbols["wave_metric_cpu_usage"] != METRIC_ENTRY):
         raise ValueError(f"Unexpected sampler layout: {alloc}")
     return image, sections
 
 
 def install_sampler(out, image, sections):
-    # Only these bytes are part of the sampler. The next method and the vendor
-    # caller retain their addresses. Clear obsolete instructions and landing pads.
+    # Both callers keep their original entry address. Remove obsolete C++ landing
+    # pads together with each old body. The compiler shares read-only literals.
+    out[METRIC_ENTRY:METRIC_END] = bytes(METRIC_END - METRIC_ENTRY)
     out[ENTRY:NEXT_FUNCTION] = bytes(NEXT_FUNCTION - ENTRY)
-    for name in (".text", ".rodata"):
+    for name, start, end in ((".text.vrmetric", METRIC_ENTRY, METRIC_END),
+                             (".text", ENTRY, NEXT_FUNCTION), (".rodata", ENTRY, NEXT_FUNCTION)):
         hdr = sections[name]
         addr, size = hdr[3], hdr[5]
-        if not ENTRY <= addr < addr + size <= NEXT_FUNCTION:
+        if not start <= addr < addr + size <= end:
             raise ValueError(f"{name} does not fit in the vendor sampler")
         out[addr:addr + size] = section_bytes(image, hdr)
 
-    # Reuse the vendor's index entry for this PC, but replace its C++ cleanup
-    # information with the compiler's C unwind rules and the new method extent.
+    # Keep the vendor's indexed FDE locations. Each replacement gets its own C
+    # unwind rules and extent, with no reference to obsolete C++ cleanups.
     frames = section_bytes(image, sections[".eh_frame"])
     cie_size = 4 + struct.unpack_from("<I", frames)[0]
     original_cie_size = 4 + struct.unpack_from("<I", out, BASE_CIE)[0]
     # lld aligns the CIE with trailing DW_CFA_nop (zero) opcodes.
     if frames[4:cie_size].rstrip(b"\0") != out[BASE_CIE + 4:BASE_CIE + original_cie_size].rstrip(b"\0"):
         raise ValueError("Sampler unwind encoding differs from the existing C CIE")
-    size, cie_offset, start_delta, extent = struct.unpack_from("<IIiI", frames, cie_size)
-    if (cie_offset != cie_size + 4 or sections[".eh_frame"][3] + cie_size + 8 + start_delta != ENTRY or
-            extent != sections[".text"][5] or any(frames[cie_size + 4 + size:])):
-        raise ValueError("Expected one unwind record covering the sampler")
-    old_size = struct.unpack_from("<I", out, BASE_FDE)[0]
-    if size > old_size:
-        raise ValueError("New unwind record does not fit the vendor FDE")
-    record = bytearray(frames[cie_size:cie_size + 4 + size]).ljust(old_size + 4, b"\0")
-    struct.pack_into("<IIi", record, 0, old_size, BASE_FDE + 4 - BASE_CIE, ENTRY - BASE_FDE - 8)
-    out[BASE_FDE:BASE_FDE + 4 + old_size] = record
+    records = {ENTRY: (BASE_FDE, sections[".text"][5]),
+               METRIC_ENTRY: (METRIC_FDE, sections[".text.vrmetric"][5])}
+    pos = cie_size
+    while any(frames[pos:]):
+        size, cie_offset, start_delta, extent = struct.unpack_from("<IIiI", frames, pos)
+        entry = sections[".eh_frame"][3] + pos + 8 + start_delta
+        if cie_offset != pos + 4 or entry not in records:
+            raise ValueError("Unexpected sampler unwind record")
+        dest, expected_extent = records.pop(entry)
+        old_size, _, old_delta = struct.unpack_from("<IIi", out, dest)
+        if dest + 8 + old_delta != entry or extent != expected_extent or size > old_size:
+            raise ValueError(f"Unwind record does not match the method at {entry:#x}")
+        record = bytearray(frames[pos:pos + 4 + size]).ljust(old_size + 4, b"\0")
+        struct.pack_into("<IIi", record, 0, old_size, dest + 4 - BASE_CIE, entry - dest - 8)
+        out[dest:dest + 4 + old_size] = record
+        pos += 4 + size
+    if records:
+        raise ValueError("Missing sampler unwind record")
 
 
 def install_manager_cleanup(out):

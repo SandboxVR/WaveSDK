@@ -1,4 +1,4 @@
-"""Rebuild the Wave virtual-wall fix from patch8. Use --apply to update the Maven artifacts."""
+"""Rebuild the virtual-wall DEX and verify the Maven artifacts with the current native readers."""
 import argparse
 import hashlib
 import json
@@ -102,16 +102,23 @@ def main():
     parser.add_argument('--apply', action='store_true')
     parser.add_argument('--java-home', type=Path, default=os.environ.get('JAVA_HOME'))
     parser.add_argument('--android-sdk', type=Path, default=os.environ.get('ANDROID_HOME'))
+    parser.add_argument('--ndk', type=Path, default=os.environ.get('ANDROID_NDK_HOME'))
     args = parser.parse_args()
     if not args.java_home or not args.android_sdk:
         parser.error('set JAVA_HOME and ANDROID_HOME or pass --java-home and --android-sdk')
 
+    sdk = args.android_sdk.resolve()
+    ndk = args.ndk or sdk / 'ndk/25.1.8937393'
+    cpu = runpy.run_path(str(HERE.parent / 'client-sdk-cpu-counters/build.py'))
     with tempfile.TemporaryDirectory() as tmp:
-        aar = rebuild_client(Path(tmp), args.java_home.resolve(), args.android_sdk.resolve())
+        work = Path(tmp)
+        wall_aar = rebuild_client(work, args.java_home.resolve(), sdk)
+        aar = cpu['build'](wall_aar, work / 'native', ndk.resolve())
     outputs = maven_files(aar)
     for rel, data in outputs.items():
         current = (ROOT / rel).read_bytes()
-        if current != data and not (args.apply and current in (original(rel), original(rel, PATCH9))):
+        if current != data and not (args.apply and any(current == original(rel, rev)
+                                                       for rev in (BASE, PATCH9, cpu['BASE']))):
             raise ValueError(f'Checked-in artifact differs from expected build: {rel}')
     if args.apply:
         for rel, data in outputs.items():

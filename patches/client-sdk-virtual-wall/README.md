@@ -12,12 +12,12 @@ Destruction cancels queued work, clears the pending request and retires the conn
 
 ## Verification
 
-From the repository root, set `JAVA_HOME` to JDK 17 and `ANDROID_HOME` to an SDK with Android 36 and build tools 36.1.0. Then run the verification script.
+From the repository root, set `JAVA_HOME` to JDK 17 and `ANDROID_HOME` to an SDK with Android 36, build tools 36.1.0 and NDK 25.1.8937393. Then run the verification script.
 
 ```sh
 python3 patches/client-sdk-virtual-wall/build.py
 ```
 
-The script runs the host lifecycle regressions, checks the seven original vendor method bodies, wires the tested code into the embedded module, and verifies the resulting Maven files byte for byte. The build reconstructs from a pinned patch8 input. Use `--apply` to update a patch8 or patch9 Maven artifact. The embedded module's only changed member is `classes.dex`.
+The script runs the host lifecycle regressions, checks the seven original vendor method bodies and rebuilds the virtual-wall DEX from the pinned patch8 input. It then applies the current native CPU readers and verifies the complete Maven files byte for byte. Use `--apply` to regenerate those files.
 
 On a Focus 3, a test Activity withheld only its own OEM bind and submitted two copies of the device's current settings with numerically equivalent tile scales. After native client readiness, the candidate worker read the second scale and the renderer allocated the OEM tile texture. During renderer loss, an update stayed pending. The same connector processed the current bundle on recreation. A separate run with the OEM service connected also waited for renderer readiness. These checks observed the handler and renderer while preserving the headset's boundary configuration.
