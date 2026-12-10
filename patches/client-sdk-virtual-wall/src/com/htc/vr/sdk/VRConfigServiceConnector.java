@@ -13,6 +13,7 @@ public class VRConfigServiceConnector {
 
     private boolean wallPending;
     private boolean wallRetired;
+    private volatile boolean wallClientReady;
     private WallUpdate queuedWallUpdate;
 
     final synchronized void requestWallConfigUpdate() {
@@ -23,8 +24,19 @@ public class VRConfigServiceConnector {
 
     final synchronized void requestWallClientUpdate() {
         if (wallRetired) return;
+        // The native renderer emits this after installing its overlay manager.
+        // Reapply even on a replacement renderer that has seen no config changes.
+        cancelQueuedWallUpdate();
+        wallClientReady = true;
         wallPending = true;
         scheduleWallUpdate(false);
+    }
+
+    final void wallOverlayGone() {
+        // The native renderer calls this during shutdown. Never wait here for
+        // a worker that may itself be inside the renderer. A queued task checks
+        // readiness again when it runs, and the next renderer replaces that task.
+        wallClientReady = false;
     }
 
     final synchronized void wallHandlerReady(Handler handler) {
@@ -56,6 +68,8 @@ public class VRConfigServiceConnector {
         cancelQueuedWallUpdate();
         mServiceConnected = false;
         mService = null;
+        // A queued config may still be usable through HTC's bundle/decorator path.
+        scheduleWallUpdate(false);
     }
 
     final synchronized void retireWallUpdates() {
@@ -73,7 +87,7 @@ public class VRConfigServiceConnector {
     }
 
     private void scheduleWallUpdate(boolean debounce) {
-        if (!wallPending || mHandler == null || !mServiceConnected || mService == null) return;
+        if (!wallPending || mHandler == null || !wallClientReady) return;
         if (queuedWallUpdate != null) {
             if (!queuedWallUpdate.debounced) return;  // Already due at the next opportunity.
             cancelQueuedWallUpdate();
@@ -87,14 +101,15 @@ public class VRConfigServiceConnector {
         // removeCallbacks cannot cancel a message that the looper already dequeued.
         if (queuedWallUpdate != task) return;
         queuedWallUpdate = null;
+        if (!wallClientReady) return; // Keep the pending settings for the next renderer.
         wallPending = false;
         virtualWallNeedUpdate = true;
-        // HTC reads the current service settings here on its HandlerThread. Keep
+        // HTC reads the current bundle/decorator and falls back to a connected OEM service. Keep
         // disconnect and teardown from invalidating the service/context mid-apply.
         mUpdateVirtualWall.run();
         // The vendor leaves its flag set if the update could not be applied.
         // Retry only on the next notification. A reentrant request stays pending.
-        if (!wallRetired && virtualWallNeedUpdate) wallPending = true;
+        if (!wallRetired && (!wallClientReady || virtualWallNeedUpdate)) wallPending = true;
     }
 
     static final class WallUpdate implements Runnable {

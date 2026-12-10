@@ -6,6 +6,7 @@
       "methods": [
         {"name": "requestWallConfigUpdate", "descriptor": "()V", "action": "add"},
         {"name": "requestWallClientUpdate", "descriptor": "()V", "action": "add"},
+        {"name": "wallOverlayGone", "descriptor": "()V", "action": "add"},
         {"name": "wallHandlerReady", "descriptor": "(Landroid/os/Handler;)V", "action": "add"},
         {"name": "wallServiceReady", "descriptor": "(Landroid/os/IBinder;)V", "action": "add"},
         {"name": "wallServiceGone", "descriptor": "()V", "action": "add"},
@@ -17,6 +18,7 @@
       "fields": [
         {"name": "wallPending", "descriptor": "Z"},
         {"name": "wallRetired", "descriptor": "Z"},
+        {"name": "wallClientReady", "descriptor": "Z"},
         {"name": "queuedWallUpdate", "descriptor": "Lcom/htc/vr/sdk/VRConfigServiceConnector$WallUpdate;"}
       ]
     },
