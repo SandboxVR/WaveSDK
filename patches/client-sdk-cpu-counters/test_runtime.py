@@ -1,4 +1,4 @@
-"""Run the packaged ARM64 CPU sampler using Unicorn 2.1.4 and in-memory procfs samples."""
+"""Run the packaged ARM64 CPU readers using Unicorn 2.1.4 and in-memory procfs samples."""
 import argparse
 import io
 from pathlib import Path
@@ -12,11 +12,14 @@ from unicorn import arm64_const as reg
 
 ENTRY = 0x6C6070
 NEXT_FUNCTION = 0x6C6A40
+METRIC_CPU = 0x5FA100
+METRIC_SHUTDOWN = 0x5F8C98
 MANAGER_RESET = 0x6C4E78
 MANAGER_DESTROY = 0x6C7690
 NOTHROW_GOT = 0xA24998
 STACK = 0x10000000
 OWNER = 0x20000000
+METRIC_OWNER = OWNER + 8  # VRMetric's collector has 8-byte alignment.
 TLS = 0x21000000
 HEAP = 0x30000000
 STOP = 0x40000000
@@ -77,7 +80,10 @@ class WaveRuntime:
                 0x9e9b20: self.ferror, 0x9e6300: self.alloc, 0x9cda30: self.memcpy,
                 0x9ce200: self.memset, 0x9cd5a0: self.delete,
                 0x9cd5c0: lambda *_: 0}.items():  # __android_log_print in manager lifecycle
-            self.uc.hook_add(UC_HOOK_CODE, self._external, method, begin=address, end=address)
+            self.stub(address, method)
+
+    def stub(self, address, method):
+        self.uc.hook_add(UC_HOOK_CODE, self._external, method, begin=address, end=address)
 
     def _external(self, uc, address, size, method):
         assert uc.reg_read(reg.UC_ARM64_REG_SP) % 16 == 0
@@ -172,13 +178,13 @@ class WaveRuntime:
             assert self.uc.reg_read(register) == value, f'ABI clobber at register {register}'
         return struct.unpack('<i', struct.pack('<I', self.uc.reg_read(X[0]) & 0xffffffff))[0]
 
-    def sample(self, text, owner=OWNER, second_thread=False):
+    def sample(self, text, owner=OWNER, second_thread=False, *, entry=ENTRY):
         # A nested poll opens a separate fixture stream while the first poll is suspended.
         outer_stream = self.data, self.cursor, self.file_open
         self.data = None if text is None else text.encode('ascii')
         self.cursor, self.file_open = 0, False
         try:
-            result = self.call(ENTRY, owner, second_thread)
+            result = self.call(entry, owner, second_thread)
             assert not self.file_open, 'Sampler leaked the file handle'
             return result
         finally:
@@ -335,6 +341,105 @@ class CounterTests(unittest.TestCase):
             self.machine.lifecycle(MANAGER_RESET, owner)
             self.machine.lifecycle(MANAGER_RESET, owner)
             self.assertEqual(self.sample(cpu_row('cpu', 1, 1), owner), expected)
+
+
+class MetricCounterTests(unittest.TestCase):
+    def setUp(self):
+        self.machine = WaveRuntime(RUNTIME)
+
+    def sample(self, text, collector=METRIC_OWNER):
+        return self.machine.sample(text, collector, entry=METRIC_CPU)
+
+    def test_cross_int_max_and_start_after_int_max(self):
+        for index, idle in enumerate((2**31 - 2, 2**31 + 10)):
+            with self.subTest(idle=idle):
+                owner = METRIC_OWNER + 512 * index
+                self.assertEqual(self.sample(cpu_row('cpu', 0, idle), owner), 0)
+                self.assertEqual(self.sample(cpu_row('cpu', 1, idle + 3), owner), 25)
+                self.assertEqual(self.sample(cpu_row('cpu', 4, idle + 4), owner), 75)
+
+    def test_single_ticks_at_uint64_max_and_wrap_recovery(self):
+        self.assertEqual(self.sample(cpu_row('cpu', U64_MAX - 1, U64_MAX - 1)), 0)
+        self.assertEqual(self.sample(cpu_row('cpu', U64_MAX - 1, U64_MAX)), 0)
+        self.assertEqual(self.sample(cpu_row('cpu', U64_MAX, U64_MAX)), 100)
+        self.assertEqual(self.sample(cpu_row('cpu', 0, 0)), 100)
+        self.assertEqual(self.sample(cpu_row('cpu', 1, 3)), 25)
+
+    def test_sum_and_percent_product_wider_than_uint64(self):
+        # All seven accounting fields advance by UINT64_MAX. Only idle is idle.
+        self.assertEqual(self.sample(cpu_row('cpu', 0, 0)), 0)
+        row = 'cpu  ' + ' '.join([str(U64_MAX)] * 7) + ' 0 0 0\n'
+        self.assertEqual(self.sample(row), 86)
+
+    def test_bad_input_keeps_previous_complete_measurement(self):
+        self.assertEqual(self.sample(cpu_row('cpu', 10, 10)), 0)
+        self.assertEqual(self.sample(cpu_row('cpu', 13, 11)), 75)
+        for invalid in (None, '', cpu_row('cpu', 15, U64_MAX + 1),
+                        cpu_row('cpu', '8x', 20), cpu_row('cpu', 14, -1),
+                        cpu_row('cpu', 14, 12) + 'cpu0 4 0\n'):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.sample(invalid), -1)
+        self.machine.read_error = True
+        self.assertEqual(self.sample(cpu_row('cpu', 99, 99)), -1)
+        self.machine.read_error = False
+        self.assertEqual(self.sample(cpu_row('cpu', 15, 14)), 40)
+
+    def test_eight_cores_use_busier_group_and_accumulate_zero_tick_intervals(self):
+        def rows(cores):
+            aggregate = cpu_row('cpu', sum(user for user, _ in cores), sum(idle for _, idle in cores))
+            return aggregate + ''.join(cpu_row(f'cpu{i}', user, idle) for i, (user, idle) in enumerate(cores))
+
+        base = 2**31 + 7
+        self.assertEqual(self.sample(rows([(base, base)] * 8)), 0)
+        cores = [(base + 1, base + 3)] * 4 + [(base + 3, base + 1)] * 4
+        self.assertEqual(self.sample(rows(cores)), 75)  # The aggregate would yield 50%.
+        idle = [(user, ticks + 1) for user, ticks in cores]
+        self.assertEqual(self.sample(rows(idle[:7] + cores[7:])), 75)
+        self.assertEqual(self.sample(rows(idle)), 0)  # Only cpu7 advanced since the last poll.
+
+    def test_topology_change_and_aggregate_fallback(self):
+        one_core = cpu_row('cpu0', 10, 10)
+        self.assertEqual(self.sample(cpu_row('cpu', 20, 20)), 0)
+        self.assertEqual(self.sample(cpu_row('cpu', 21, 27)), 13)  # Round 12.5 once.
+        self.assertEqual(self.sample(cpu_row('cpu', 22, 28) + one_core), 13)
+        self.assertEqual(self.sample(cpu_row('cpu', 22, 30) + one_core), 0)
+        self.assertEqual(self.sample(cpu_row('cpu', 25, 32) + one_core), 60)
+
+    def test_collector_owns_one_allocation_until_vendor_shutdown(self):
+        owner = METRIC_OWNER
+        other = owner + 512
+        self.machine.alloc_fail = True
+        self.assertEqual(self.sample(cpu_row('cpu', 0, 0)), -1)
+        self.assertEqual(self.machine.allocated, [])
+        self.machine.alloc_fail = False
+        self.assertEqual(self.sample(cpu_row('cpu', 0, 0)), 0)
+        self.assertEqual(self.sample(cpu_row('cpu', 200, 300), other), 0)
+        self.assertEqual(self.sample(cpu_row('cpu', 10, 0)), 100)
+        self.assertEqual(self.sample(cpu_row('cpu', 200, 310), other), 0)
+        first, second = self.machine.allocated
+        self.assertEqual(bytes(self.machine.uc.mem_read(owner, 72)), struct.pack('<Q', first) + bytes(64))
+        self.assertEqual(bytes(self.machine.uc.mem_read(other, 72)), struct.pack('<Q', second) + bytes(64))
+
+        # Exercise the vendor stop routine, including its join before deleting history.
+        thread = 0x1234
+        joins = []
+
+        def join(handle, result, unused):
+            self.assertEqual((handle, result), (thread, 0))
+            self.assertEqual(self.machine.freed, [])
+            joins.append(handle)
+            return 0
+
+        self.machine.uc.mem_write(owner + 72, struct.pack('<Q', thread))
+        for address in (0x9cfb70, 0x9cfae0, 0x9cfb80):  # mutex_lock, cond_signal, mutex_unlock
+            self.machine.stub(address, lambda *_: 0)
+        self.machine.stub(0x9cfc50, join)
+        self.machine.call(METRIC_SHUTDOWN, owner, second_thread=True)
+        self.assertEqual(joins, [thread])
+        self.assertEqual(self.machine.freed, [first])
+        self.assertEqual(bytes(self.machine.uc.mem_read(owner, 72)), bytes(72))
+        self.assertEqual(self.sample(cpu_row('cpu', 202, 312), other), 50)
+        self.assertEqual(self.sample(cpu_row('cpu', 400, 400), owner), 0)
 
 
 if __name__ == '__main__':

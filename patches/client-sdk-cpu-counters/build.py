@@ -1,24 +1,20 @@
-"""Rebuild the Wave CPU sampler from patch6 and verify the packaged Maven files."""
+"""Rebuild both Wave CPU readers and verify the packaged Maven files."""
 import argparse
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 
-from patch_runtime import patch_runtime
-
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-BASE = '560f0725d150546c72f8d6bb3388941ba73305da'
-PREVIOUS_REVISIONS = (
-    '5379c9a31f10e65c7c92386c3510880aaf04f886',  # manager teardown
-    'a38fa1a4335bca59aabb4dde0c2fd3696dfd94ad',  # patch7
-    BASE,
-)
+patch_runtime = runpy.run_path(str(HERE / 'patch_runtime.py'))['patch_runtime']
+BASE = '4f3419fb05743856ad4f03f2fe208113bbd3782a'  # latest virtual-wall DEX
+NATIVE_BASE = '560f0725d150546c72f8d6bb3388941ba73305da'  # before the CPU reader replacements
+PREVIOUS_RUNTIME_SHA256 = '94743b7a02ee1d3312108c6d6d9c490baf484acf2f478ddd5ed4992db555eca0'
 RUNTIME = 'lib/arm64-v8a/libwvr_runtime.so'
 IDENTITY_CLASSES = (
     'com/sandboxvr/wave/CompositorSettings.class',
@@ -49,7 +45,7 @@ def update_runtime_identity(jar, before, after):
     for path in IDENTITY_CLASSES:
         data = pack.read_zip(jar, path)
         if data.count(old) != 1:
-            raise ValueError(f'Unexpected patch6 runtime identity in {path}')
+            raise ValueError(f'Unexpected previous runtime identity in {path}')
         replacements[path] = data.replace(old, new)
     return replace_members(jar, replacements)
 
@@ -57,7 +53,10 @@ def update_runtime_identity(jar, before, after):
 def build(aar, work, ndk):
     module = pack.read_zip(aar, pack.MODULE)
     before = pack.read_zip(module, RUNTIME)
-    after = patch_runtime(before, ndk, work)
+    if pack.sha(before) != PREVIOUS_RUNTIME_SHA256:
+        raise ValueError('Unexpected input runtime in the virtual-wall Maven artifact')
+    native_module = pack.read_zip(original(pack.CLIENT, NATIVE_BASE), pack.MODULE)
+    after = patch_runtime(pack.read_zip(native_module, RUNTIME), ndk, work)
     module = replace_members(module, {RUNTIME: after})
     classes = update_runtime_identity(pack.read_zip(aar, 'classes.jar'), before, after)
     aar = replace_members(aar, {pack.MODULE: module, 'classes.jar': classes})
@@ -96,7 +95,7 @@ def main():
     outputs = maven_files(aar)
     for rel, data in outputs.items():
         current = (ROOT / rel).read_bytes()
-        if current != data and not (args.apply and any(current == original(rel, rev) for rev in PREVIOUS_REVISIONS)):
+        if current != data and not (args.apply and current == original(rel)):
             raise ValueError(f'Checked-in artifact differs from the expected build: {rel}')
     if args.apply:
         for rel, data in outputs.items():
