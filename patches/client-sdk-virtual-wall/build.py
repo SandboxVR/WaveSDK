@@ -13,13 +13,14 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 BASE = 'd76cbbb280bd1b02e5012cc17bc3fe1984281c66'
+PATCH9 = '03e7aeef94ac1a3627a19a6155340cbf25e0e084'
 ready = runpy.run_path(str(HERE.parent / 'client-sdk-vr-ready/build.py'))
 pack = ready['pack']
 jar_classes = ready['jar']
 
 
-def original(rel):
-    return subprocess.check_output(['git', 'show', f'{BASE}:{rel.as_posix()}'], cwd=ROOT)
+def original(rel, revision=BASE):
+    return subprocess.check_output(['git', 'show', f'{revision}:{rel.as_posix()}'], cwd=ROOT)
 
 
 def tool_dependencies():
@@ -110,7 +111,7 @@ def main():
     outputs = maven_files(aar)
     for rel, data in outputs.items():
         current = (ROOT / rel).read_bytes()
-        if current != data and not (args.apply and current == original(rel)):
+        if current != data and not (args.apply and current in (original(rel), original(rel, PATCH9))):
             raise ValueError(f'Checked-in artifact differs from expected build: {rel}')
     if args.apply:
         for rel, data in outputs.items():
